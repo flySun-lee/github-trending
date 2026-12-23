@@ -1,11 +1,13 @@
-"""GitHub Trending 每日 Top10 -> 飞书群机器人  (v6)
+"""GitHub Trending 每日 Top10 -> 飞书群机器人  (v7)
 
 主数据源：trending 页面 HTML（今日新增 star、语言、简介从 API 补足）
 兜底：GitHub 官方搜索 API
+认证：优先用运行环境自带的 GITHUB_TOKEN（5000 次/小时），避免未认证限额
 """
 import os
 import re
 import datetime
+import time
 import requests
 
 TRENDING_URL = "https://github.com/trending?since=daily"
@@ -14,7 +16,13 @@ API_URL = "https://api.github.com/search/repositories"
 REPO_URL = "https://api.github.com/repos/"
 TODAY = datetime.date.today().isoformat()
 
-assert "v6" in __doc__
+assert "v7" in __doc__
+
+# Actions 自带认证令牌；本地手动运行时没有，走未认证路径
+_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+AUTH_HEADERS = {**HEADERS, "Accept": "application/vnd.github+json"}
+if _token:
+    AUTH_HEADERS["Authorization"] = f"token {_token}"
 
 
 def _pick(block, pattern, default="—"):
@@ -43,21 +51,26 @@ def fetch_by_html(html):
 
 
 def enrich_descriptions(repos):
-    """为每个仓库批量抓取项目简介（GitHub repos API，不改动主数据源）。"""
+    """为每个仓库抓简介，失败自动重试一次（撞限额时很多是瞬时的）。"""
     for r in repos:
         if r["desc"]:
             continue
-        try:
-            resp = requests.get(
-                REPO_URL + r["repo"],
-                headers={**HEADERS, "Accept": "application/vnd.github+json"},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            r["desc"] = (data.get("description") or "").strip() or "（暂无简介）"
-        except Exception as e:
-            r["desc"] = f"（简介获取失败: {type(e).__name__}）"
+        last_err = None
+        for attempt in (1, 2):
+            try:
+                resp = requests.get(REPO_URL + r["repo"], headers=AUTH_HEADERS, timeout=15)
+                if resp.status_code == 403 and attempt == 1:
+                    # 未认证撞限额：等一小会儿再试
+                    time.sleep(3)
+                    continue
+                resp.raise_for_status()
+                r["desc"] = (resp.json().get("description") or "").strip() or "（暂无简介）"
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+        if last_err:
+            r["desc"] = f"（简介获取失败，已跳过）"
     return repos
 
 
@@ -72,7 +85,7 @@ def fetch_by_api():
             "order": "desc",
             "per_page": 10,
         },
-        headers={**HEADERS, "Accept": "application/vnd.github+json"},
+        headers=AUTH_HEADERS,
         timeout=30,
     )
     resp.raise_for_status()
