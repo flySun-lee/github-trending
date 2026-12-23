@@ -1,62 +1,82 @@
-"""每天抓取 GitHub Trending Top10，推送到飞书群机器人。"""
+"""每天抓取 GitHub Trending Top10，推送到飞书群机器人。
+
+解析 HTML 失败时自动降级到 GitHub 搜索 API（最近创建、本周 star 暴涨的仓库），
+保证消息一定能发出去。
+"""
 import os
 import re
+import datetime
 import requests
 
 TRENDING_URL = "https://github.com/trending?since=daily"
 HEADERS = {"User-Agent": "Mozilla/5.0 (trending-bot)"}
 
 
-def fetch_top10():
-    resp = requests.get(TRENDING_URL, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    html = resp.text
+def _lang(block):
+    m = re.search(r'itemprop="programmingLanguage"[^>]*>\s*([^<]+)', block)
+    return m.group(1).strip() if m else "—"
 
-    # 每个 trending 仓库都在 <article class="Box-row"> 里
-    blocks = re.findall(
-        r'<article class="Box-row">(.*?)</article>', html, re.S
-    )
 
+def _today(block):
+    m = re.search(r'([\d.,kKm]+)\s*(?:</span>|</a>)?\s*stars today', block, re.I)
+    return m.group(1) if m else "—"
+
+
+def fetch_by_html(html):
+    """策略1：解析 trending 页面，每仓库一个 <article> 块。"""
     repos = []
+    blocks = re.findall(r'<article[^>]*>(.*?)</article>', html, re.S)
+    if not blocks:
+        return repos
     for block in blocks[:10]:
-        # 仓库名：第一个 h2 里的链接，形如 "/owner/repo"
-        name_match = re.search(
-            r'<h2 class="d-inline-block">(.*?)</h2>', block, re.S
-        )
-        if not name_match:
+        name_m = re.search(r'<h2[^>]*>\s*<a[^>]*href="(/[^"]+)"', block)
+        if not name_m:
             continue
-        link_match = re.search(r'href="(/[^"]+)"', name_match.group(1))
-        if not link_match:
-            continue
-        repo = link_match.group(1).strip("/")
-
-        # 语言：span class="color-fg-default text-bold mr-1" 里的文字
-        lang_match = re.search(
-            r'<span itemprop="programmingLanguage">(.*?)</span>', block
-        )
-        lang = lang_match.group(1) if lang_match else "—"
-
-        # star 数：class="text-small" 的 Link 里形如 "1.2k" 的数字
-        star_match = re.search(
-            r'href="%s/stargazers"[^>]*>\s*([0-9.kKMm+]+)\s*</a>'
-            % re.escape(repo),
-            block,
-        )
-        stars = star_match.group(1) if star_match else "—"
-
-        today_match = re.search(r'([0-9.kKMm+]+)\s*</span>\s*stars\s*today', block)
-        today = today_match.group(1) if today_match else "—"
-
-        repos.append((repo, lang, stars, today))
-
+        repo = name_m.group(1).strip("/")
+        star_m = re.search(r'/stargazers"[^>]*>.*?>([\d.,kKm]+)\s*<', block, re.S)
+        stars = star_m.group(1) if star_m else "—"
+        repos.append((repo, _lang(block), stars, _today(block)))
     return repos
 
 
+def fetch_by_api():
+    """策略2：GitHub 搜索 API 兜底，语义接近 trending（近期爆火的仓库）。"""
+    week_ago = (datetime.date.today() - datetime.timedelta(days=7)).isoformat()
+    resp = requests.get(
+        "https://api.github.com/search/repositories",
+        params={
+            "q": f"created:>{week_ago} stars:>1000",
+            "sort": "stars",
+            "order": "desc",
+            "per_page": 10,
+        },
+        headers={**HEADERS, "Accept": "application/vnd.github+json"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    repos = []
+    for it in resp.json().get("items", [])[:10]:
+        repos.append(
+            (it["full_name"], it.get("language") or "—", f"{it['stargazers_count']:,}", "—")
+        )
+    return repos
+
+
+def fetch_top10():
+    resp = requests.get(TRENDING_URL, headers=HEADERS, timeout=30)
+    resp.raise_for_status()
+    repos = fetch_by_html(resp.text)
+    if repos:
+        return repos, "html"
+    repos = fetch_by_api()
+    return repos, "api"
+
+
 def build_message(repos):
-    today = repos and "今天" or ""
-    lines = [f"🚀 GitHub Trending 每日 Top10（{today}）"]
-    for i, (repo, lang, stars, today_add) in enumerate(repos, 1):
-        lines.append(f"{i:2d}. {repo}  {stars}★(今日+{today_add})  {lang}")
+    lines = ["🚀 GitHub Trending 每日 Top10"]
+    for i, (repo, lang, stars, today) in enumerate(repos, 1):
+        delta = f"(今日+{today})" if today != "—" else ""
+        lines.append(f"{i:2d}. {repo}  {stars}★ {delta}  {lang}")
     return "\n".join(lines)
 
 
@@ -74,13 +94,13 @@ def push_to_feishu(text):
 
 
 def main():
-    repos = fetch_top10()
+    repos, source = fetch_top10()
     if not repos:
-        raise SystemExit("没有解析到 trending 数据")
+        raise SystemExit("两种数据源都没取到数据")
+    print("数据源:", source)
     text = build_message(repos)
     print(text)
-    result = push_to_feishu(text)
-    print("飞书返回:", result)
+    print("飞书返回:", push_to_feishu(text))
 
 
 if __name__ == "__main__":
