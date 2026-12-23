@@ -65,11 +65,21 @@ def fetch_by_api():
 def fetch_top10():
     resp = requests.get(TRENDING_URL, headers=HEADERS, timeout=30)
     resp.raise_for_status()
-    repos = fetch_by_html(resp.text)
+    html = resp.text
+    repos = fetch_by_html(html)
     if repos:
         return repos, "html"
-    repos = fetch_by_api()
-    return repos, "api"
+    print(f"HTML 解析失败：页面里只找到 {len(repos)} 个仓库块，重试整页")
+    # 打印页面开头一段原始 HTML，方便诊断结构
+    print("页面片段:", html[:300].replace("\n", " "))
+    try:
+        repos = fetch_by_api()
+        if repos:
+            print("已切换到 API 数据源")
+            return repos, "api"
+    except Exception as e:
+        print("API 数据源也失败:", repr(e))
+    return repos, "none"
 
 
 def build_message(repos):
